@@ -63,7 +63,7 @@ pub const Seq = struct {
 pub const Kept = struct { id: u64, at: u32 };
 /// Where a prompt pass resumes: a kept state's id and position.
 pub const Resume = struct { id: u64, at: usize };
-const Snap = struct { buf: cuda.DeviceBuffer, at: usize };
+pub const Snap = struct { buf: cuda.DeviceBuffer, at: usize };
 /// Kept states stand on the prompt grid; the HCA rings keep this many positions below one.
 pub const snap_ring: usize = 128;
 
@@ -867,6 +867,57 @@ pub const Engine = struct {
 
     pub fn holds(e: *const Engine, id: u64) bool {
         return e.snaps.contains(id);
+    }
+
+    pub fn syncStream(e: *const Engine) !void {
+        try e.stream.synchronize();
+    }
+
+    /// Allocate a blank kept state at `at` (populated later from disk or peer broadcast).
+    pub fn blankAs(e: *Engine, id: u64, at: usize) !void {
+        if (at == 0 or at % snap_grid != 0 or at > e.capacity or e.snaps.contains(id)) return error.BadKeep;
+        var buf = try cuda.DeviceBuffer.alloc(e.d, e.stateBytes(at));
+        errdefer buf.free();
+        try e.snaps.put(e.gpa, id, .{ .buf = buf, .at = at });
+    }
+
+    /// Copy host bytes into or out of a kept state's device buffer on this rank.
+    pub fn copySnapHost(e: *Engine, id: u64, off: u64, host: []u8, out: bool, sync_now: bool) !void {
+        const x = e.snaps.get(id) orelse return error.NoKeptState;
+        if (off > x.buf.len or host.len > x.buf.len - off) return error.BadKeptRange;
+        if (host.len > 0) {
+            errdefer e.stream.synchronize() catch {};
+            if (out) {
+                try e.d.check(e.d.api.cuMemcpyDtoHAsync_v2(host.ptr, x.buf.ptr + off, host.len, e.stream.handle), "cuMemcpyDtoHAsync");
+            } else {
+                try e.d.check(e.d.api.cuMemcpyHtoDAsync_v2(x.buf.ptr + off, host.ptr, host.len, e.stream.handle), "cuMemcpyHtoDAsync");
+            }
+        }
+        if (sync_now) try e.stream.synchronize();
+    }
+
+    /// Broadcast packed byte ranges `(off_lo, off_hi, len_lo, len_hi)` inside kept state `id` from rank 0.
+    pub fn bcastSnapRanges(e: *Engine, id: u64, packed_ranges: []const u32) !void {
+        if (packed_ranges.len % 4 != 0) return error.BadStep;
+        const g = e.group orelse return;
+        if (g.world <= 1 or packed_ranges.len == 0) return;
+        const x = e.snaps.get(id) orelse return error.NoKeptState;
+        var i: usize = 0;
+        while (i < packed_ranges.len) : (i += 4) {
+            const off = @as(u64, packed_ranges[i]) | (@as(u64, packed_ranges[i + 1]) << 32);
+            const len = @as(u64, packed_ranges[i + 2]) | (@as(u64, packed_ranges[i + 3]) << 32);
+            if (off > x.buf.len or len > x.buf.len - off) return error.BadKeptRange;
+        }
+        try g.lib.check(g.lib.api.ncclGroupStart(), "ncclGroupStart");
+        i = 0;
+        while (i < packed_ranges.len) : (i += 4) {
+            const off = @as(u64, packed_ranges[i]) | (@as(u64, packed_ranges[i + 1]) << 32);
+            const len = @as(u64, packed_ranges[i + 2]) | (@as(u64, packed_ranges[i + 3]) << 32);
+            if (len == 0) continue;
+            try g.lib.check(g.lib.api.ncclBroadcast(x.buf.ptr + off, x.buf.ptr + off, @intCast(len), .u8, 0, g.comm, e.stream.handle), "ncclBroadcast");
+        }
+        try g.lib.check(g.lib.api.ncclGroupEnd(), "ncclGroupEnd");
+        try e.stream.synchronize();
     }
 
     pub fn dropState(e: *Engine, id: u64) void {

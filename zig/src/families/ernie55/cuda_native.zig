@@ -114,6 +114,21 @@ const Owned = struct {
     benchmark_group: ?[]const u8 = null,
 };
 
+pub fn engineOf(ptr: *anyopaque) *engine.Engine {
+    const own: *Owned = @ptrCast(@alignCast(ptr));
+    return own.e;
+}
+
+pub fn leaderOf(ptr: *anyopaque) *follow.Leader {
+    const own: *Owned = @ptrCast(@alignCast(ptr));
+    return &own.lanes.x;
+}
+
+pub fn worldOf(ptr: *anyopaque) usize {
+    const own: *Owned = @ptrCast(@alignCast(ptr));
+    return own.place.world;
+}
+
 pub fn benchmark(p: *anyopaque) struct { ranks: ?u32, group: ?[]const u8 } {
     const own: *Owned = @ptrCast(@alignCast(p));
     return .{ .ranks = if (own.group) |g| @intCast(g.world) else 1, .group = own.benchmark_group };

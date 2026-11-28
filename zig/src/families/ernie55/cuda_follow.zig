@@ -19,6 +19,8 @@ pub const Kind = enum(u32) {
     drop, // ids: kept states rank 0 let go
     verify_many, // depth: parts; ids: (slot, n) a part, then every part's ids
     block_many, // depth: parts; ids: (slot, kept_n, anchor, out_len, advance) per part
+    disk_blank, // a: kept id, seed: position at
+    disk_bcast, // a: kept id, ids: packed (off_lo, off_hi, len_lo, len_hi) tuples
 };
 
 pub const Header = extern struct {
@@ -146,6 +148,37 @@ pub const Leader = struct {
             return err;
         };
         return .{ .id = id, .at = @intCast(at) };
+    }
+
+    pub fn asleep(x: Leader) bool {
+        return if (x.link) |l| l.asleep else false;
+    }
+
+    /// Allocate a blank kept state at `at` across all ranks for disk restore.
+    pub fn diskBlank(x: Leader, at: usize) !engine.Kept {
+        if (x.e.next_snap > std.math.maxInt(u32)) return error.SnapshotIdLimit;
+        const id = x.e.next_snap;
+        x.e.next_snap += 1;
+        try x.e.blankAs(id, at);
+        errdefer x.drop(id);
+        try x.send(.{ .kind = @intFromEnum(Kind.disk_blank), .a = id, .seed = at }, &.{});
+        return .{ .id = id, .at = @intCast(at) };
+    }
+
+    /// Broadcast packed buffer ranges of kept state `id` from rank 0 to all followers.
+    pub fn diskBcast(x: Leader, id: u64, packed_ranges: []const u32) !void {
+        const l = x.link orelse return;
+        if (packed_ranges.len == 0) return;
+        const step_max = (l.ids.len / 4) * 4;
+        if (step_max == 0) return error.TooManyIds;
+        var off: usize = 0;
+        while (off < packed_ranges.len) {
+            const take = @min(step_max, packed_ranges.len - off);
+            const chunk_ids = packed_ranges[off..][0..take];
+            try x.send(.{ .kind = @intFromEnum(Kind.disk_bcast), .a = id }, chunk_ids);
+            try x.e.bcastSnapRanges(id, chunk_ids);
+            off += take;
+        }
     }
 
     /// A state rank 0's store let go: freed here now, on the other ranks at the next step.
@@ -365,6 +398,8 @@ pub fn follow(e: *Engine, link: *Link) !void {
                 }
                 try e.blockMany(parts[0..np]);
             },
+            .disk_blank => try e.blankAs(h.a, @intCast(h.seed)),
+            .disk_bcast => try e.bcastSnapRanges(h.a, msg.ids),
         }
     }
 }
